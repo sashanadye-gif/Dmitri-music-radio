@@ -1,0 +1,414 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Prototipo Racing 2D (Phaser) — Mejorado</title>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+  <style>body { margin:0; background:#111 } canvas { display:block; margin:0 auto }</style>
+</head>
+<body>
+<script>
+/*
+Prototipo top-down "realista" en Phaser 3 con:
+- Suspensión (bobbing) y tilt
+- Sonido de motor (WebAudio) con pitch según RPM
+- Partículas: polvo al acelerar, chispas al derrapar/colisión
+- Controles: Flechas / WASD, R reset, 1/2/3 paisajes
+
+Guarda como index.html y abre en un servidor local (python -m http.server).
+*/
+const WIDTH = 960;
+const HEIGHT = 640;
+
+const landscapes = [
+  { key: 'city', url: 'https://i.imgur.com/8z7Z6K8.png', name: 'Ciudad' },
+  { key: 'desert', url: 'https://i.imgur.com/3s8W1vZ.jpg', name: 'Desierto' },
+  { key: 'snow', url: 'https://i.imgur.com/XJ0KXg9.jpg', name: 'Nieve' }
+];
+
+class MainScene extends Phaser.Scene {
+  preload() {
+    this.load.image('car', 'https://i.imgur.com/2yaf2wb.png');
+    landscapes.forEach(l => this.load.image(l.key, l.url));
+  }
+  create() {
+    // Background
+    this.landIndex = 0;
+    this.bg = this.add.tileSprite(WIDTH/2, HEIGHT/2, WIDTH, HEIGHT, landscapes[this.landIndex].key).setDepth(0);
+
+    // Pista (simple)
+    this.trackGraphics = this.add.graphics();
+    this.walls = [];
+    const trackOuter = new Phaser.Geom.Rectangle(60, 60, WIDTH-120, HEIGHT-120);
+    const trackInner = new Phaser.Geom.Rectangle(220, 160, WIDTH-440, HEIGHT-320);
+    this.walls.push(trackOuter);
+    this.walls.push(trackInner);
+
+    this.trackGraphics.clear();
+    this.trackGraphics.fillStyle(0x6b6b6b, 1);
+    this.trackGraphics.fillRect(trackOuter.x, trackOuter.y, trackOuter.width, trackOuter.height);
+    this.trackGraphics.fillStyle(0x2e8b57, 1);
+    this.trackGraphics.fillRect(trackInner.x, trackInner.y, trackInner.width, trackInner.height);
+    this.trackGraphics.lineStyle(6, 0x000000, 1);
+    this.trackGraphics.strokeRectShape(trackOuter);
+    this.trackGraphics.strokeRectShape(trackInner);
+
+    // Checkpoints (4)
+    this.checkpoints = [];
+    const cpSize = { w: 20, h: 120 };
+    const cx = WIDTH/2, cy = HEIGHT/2;
+    this.checkpoints.push(new Phaser.Geom.Rectangle(cx - cpSize.w/2, 70, cpSize.w, cpSize.h)); // norte
+    this.checkpoints.push(new Phaser.Geom.Rectangle(WIDTH - 70, cy - cpSize.w/2, cpSize.h, cpSize.w)); // este
+    this.checkpoints.push(new Phaser.Geom.Rectangle(cx - cpSize.w/2, HEIGHT - 70 - cpSize.h, cpSize.w, cpSize.h)); // sur
+    this.checkpoints.push(new Phaser.Geom.Rectangle(70 - cpSize.h/2, cy - cpSize.w/2, cpSize.h, cpSize.w)); // oeste
+    this.cpGraphics = this.add.graphics();
+    this.cpGraphics.fillStyle(0xffff00, 0.12);
+    this.checkpoints.forEach(cp => this.cpGraphics.fillRectShape(cp));
+    this.cpGraphics.lineStyle(2, 0xffff00, 0.6);
+    this.checkpoints.forEach(cp => this.cpGraphics.strokeRectShape(cp));
+
+    // Car sprite
+    this.car = this.add.sprite(WIDTH/2, HEIGHT/2 + 180, 'car');
+    this.car.setScale(0.5);
+    this.car.setDepth(2);
+    this.car.setOrigin(0.5, 0.5);
+
+    // Physics state
+    this.vel = new Phaser.Math.Vector2(0,0);
+    this.maxSpeed = 520; // px / s
+    this.acceleration = 1100;
+    this.brakeAcc = 2200;
+    this.reverseMax = 140;
+    this.turnSpeed = 160;
+    this.lateralDamping = 0.12;
+    this.globalDrag = 0.985;
+
+    // Suspension params
+    this.suspensionAmount = 4.5; // px
+    this.suspensionFreq = 8; // Hz
+    this.suspensionDamping = 0.6;
+
+    // Lap & CP
+    this.currentCP = 0;
+    this.laps = 0;
+    this.lapStartTime = this.time.now;
+    this.lastLapTime = 0;
+
+    // Input
+    this.cursors = this.input.keyboard.createCursorKeys();
+    this.keys = this.input.keyboard.addKeys('W,S,A,D,R,ONE,TWO,THREE');
+
+    // UI
+    this.speedText = this.add.text(14, 14, '', { font:'18px monospace', fill:'#ffffff' }).setDepth(10);
+    this.lapText = this.add.text(14, 40, '', { font:'16px monospace', fill:'#ffffff' }).setDepth(10);
+    this.timeText = this.add.text(14, 64, '', { font:'16px monospace', fill:'#ffffff' }).setDepth(10);
+    this.landText = this.add.text(14, 88, 'Paisaje: ' + landscapes[this.landIndex].name, { font:'16px monospace', fill:'#ffffff' }).setDepth(10);
+    this.rpmText = this.add.text(14, 112, 'RPM: --', { font:'16px monospace', fill:'#ffffff' }).setDepth(10);
+
+    this.help = this.add.text(WIDTH - 260, 12,
+      'Flechas/WASD: conducir\nR: reset\n1/2/3: paisaje\nToca o presiona una tecla para activar sonido', { font:'14px monospace', fill:'#ffffff' })
+      .setDepth(10).setAlign('right');
+
+    // Trail & particles
+    this.trail = this.add.graphics().setDepth(1);
+    this.createParticles();
+
+    // Camera
+    this.cameras.main.setBounds(0,0, WIDTH, HEIGHT);
+    this.cameras.main.startFollow(this.car, true, 0.08, 0.08);
+
+    // WebAudio engine (lazy init on first interaction)
+    this.audioInited = false;
+    this.engine = null; // will hold engine audio nodes
+    this.input.keyboard.on('keydown', () => { if(!this.audioInited) this.initAudio(); });
+    this.input.on('pointerdown', () => { if(!this.audioInited) this.initAudio(); });
+
+    // Start state
+    this.resetCar();
+    this.lastVelForTilt = 0;
+    this.lastTime = this.time.now;
+  }
+
+  createParticles() {
+    // Create a small circle texture for particles
+    const g = this.make.graphics({x:0,y:0,add:false});
+    g.fillStyle(0xffffff,1);
+    g.fillCircle(4,4,4);
+    g.generateTexture('p_white', 8, 8);
+    g.clear();
+
+    // Dust emitter for throttle
+    this.particles = this.add.particles('p_white').setDepth(1);
+    this.dustEmitter = this.particles.createEmitter({
+      x: this.car.x, y: this.car.y,
+      angle: { min: 180-15, max: 180+15 },
+      speed: { min: 40, max: 140 },
+      lifespan: 400,
+      alpha: { start: 0.8, end: 0 },
+      scale: { start: 0.6, end: 0.1 },
+      quantity: 0,
+      blendMode: 'NORMAL',
+      tint: 0xbf9b67
+    });
+
+    // Skid emitter (more violent, for drifting/braking)
+    this.skidEmitter = this.particles.createEmitter({
+      x: this.car.x, y: this.car.y,
+      speed: { min: 60, max: 240 },
+      lifespan: 700,
+      scale: { start: 0.7, end: 0.1 },
+      alpha: { start: 1, end: 0 },
+      quantity: 0,
+      tint: [0xffffff, 0xffcc66],
+      blendMode: 'ADD'
+    });
+  }
+
+  initAudio() {
+    try {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioContext();
+      const baseOsc = ctx.createOscillator();
+      const harmOsc = ctx.createOscillator();
+      const gainNode = ctx.createGain();
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 2200;
+      gainNode.gain.value = 0.0005; // start very low to avoid click; we'll ramp
+      baseOsc.type = 'sawtooth';
+      harmOsc.type = 'sine';
+      baseOsc.frequency.value = 120;
+      harmOsc.frequency.value = 240;
+      baseOsc.connect(lp);
+      harmOsc.connect(lp);
+      lp.connect(gainNode);
+      gainNode.connect(ctx.destination);
+      baseOsc.start();
+      harmOsc.start();
+      this.audioInited = true;
+      this.engine = { ctx, baseOsc, harmOsc, gainNode, lp, targetGain:0.12 };
+      // ramp gain up a little to be audible but not loud
+      gainNode.gain.cancelScheduledValues(ctx.currentTime);
+      gainNode.gain.setValueAtTime(0.0005, ctx.currentTime);
+      gainNode.gain.linearRampToValueAtTime(0.01, ctx.currentTime + 0.2);
+      // WebAudio requires resume on user gesture in some browsers; ensure context resumed
+      if (ctx.state === 'suspended') ctx.resume();
+    } catch(e) {
+      console.warn('WebAudio no disponible:', e);
+      this.audioInited = false;
+    }
+  }
+
+  updateEngineAudio(speedNorm) {
+    if (!this.audioInited || !this.engine) return;
+    const e = this.engine;
+    const ctx = e.ctx;
+    // Simulate RPM (0..7000)
+    const rpm = Math.round(1000 + speedNorm * 6000);
+    // Map rpm to frequency
+    const baseFreq = 80 + speedNorm * 800; // base
+    const harmFreq = baseFreq * 2.01; // slight detune
+    // Smooth frequency changes
+    const now = ctx.currentTime;
+    e.baseOsc.frequency.setTargetAtTime(baseFreq, now, 0.08);
+    e.harmOsc.frequency.setTargetAtTime(harmFreq, now, 0.08);
+    // Volume proportional to engine load (keep modest)
+    const volume = 0.04 + speedNorm * 0.14;
+    e.gainNode.gain.setTargetAtTime(volume * e.targetGain, now, 0.1);
+    // Slightly change lowpass cutoff to simulate throttle
+    e.lp.frequency.setTargetAtTime(1200 + speedNorm * 4000, now, 0.12);
+
+    // Update RPM UI
+    this.rpmText.setText('RPM: ' + rpm);
+  }
+
+  update(time, delta) {
+    const dt = delta / 1000;
+
+    // Landscape keys
+    if (Phaser.Input.Keyboard.JustDown(this.keys.ONE)) this.setLandscape(0);
+    if (Phaser.Input.Keyboard.JustDown(this.keys.TWO)) this.setLandscape(1);
+    if (Phaser.Input.Keyboard.JustDown(this.keys.THREE)) this.setLandscape(2);
+
+    // Reset
+    if (Phaser.Input.Keyboard.JustDown(this.keys.R)) this.resetCar();
+
+    // Input
+    const up = this.cursors.up.isDown || this.keys.W.isDown;
+    const down = this.cursors.down.isDown || this.keys.S.isDown;
+    const left = this.cursors.left.isDown || this.keys.A.isDown;
+    const right = this.cursors.right.isDown || this.keys.D.isDown;
+
+    // forward & lateral vectors
+    const angle = Phaser.Math.DegToRad(this.car.angle - 90);
+    const forward = new Phaser.Math.Vector2(Math.cos(angle), Math.sin(angle));
+    const lateral = new Phaser.Math.Vector2(-forward.y, forward.x);
+
+    let forwardVel = Phaser.Math.Dot(this.vel, forward);
+    let lateralVel = Phaser.Math.Dot(this.vel, lateral);
+
+    // throttle / brake
+    if (up) {
+      forwardVel += this.acceleration * dt;
+      // emit dust while accelerating
+      const emitCount = (Math.random() < 0.7) ? 1 : 0;
+      if (this.dustEmitter) {
+        this.dustEmitter.setPosition(this.car.x - forward.x*20, this.car.y - forward.y*20);
+        this.dustEmitter.setAngle({ min: Phaser.Math.RadToDeg(Math.atan2(forward.y, forward.x)) + 180 - 20, max: Phaser.Math.RadToDeg(Math.atan2(forward.y, forward.x)) + 180 + 20 });
+        this.dustEmitter.setQuantity(emitCount);
+      }
+    } else {
+      if (this.dustEmitter) this.dustEmitter.setQuantity(0);
+    }
+
+    if (down) {
+      if (forwardVel > 0) {
+        // strong brake
+        forwardVel -= this.brakeAcc * dt;
+        // emit skid particles when braking hard
+        if (this.skidEmitter) {
+          this.skidEmitter.setPosition(this.car.x + forward.x*10, this.car.y + forward.y*10);
+          this.skidEmitter.setQuantity( (Math.random() < 0.7) ? 2 : 0 );
+        }
+      } else {
+        forwardVel -= (this.acceleration/1.5) * dt;
+      }
+    } else {
+      if (this.skidEmitter) this.skidEmitter.setQuantity(0);
+      forwardVel *= 0.995;
+    }
+
+    // clamp speeds
+    if (forwardVel > this.maxSpeed) forwardVel = this.maxSpeed;
+    if (forwardVel < -this.reverseMax) forwardVel = -this.reverseMax;
+
+    // lateral damping (grip)
+    lateralVel *= this.lateralDamping;
+
+    // reconstruct velocity
+    this.vel = forward.scale(forwardVel).add(lateral.scale(lateralVel));
+
+    // Turning depends on forwardVel magnitude and direction
+    const speedFactor = Phaser.Math.Clamp(Math.abs(forwardVel) / this.maxSpeed, 0, 1);
+    const turnAmount = this.turnSpeed * (speedFactor + 0.15) * dt;
+    if (left) this.car.angle -= turnAmount * (forwardVel >= 0 ? 1 : -0.6);
+    if (right) this.car.angle += turnAmount * (forwardVel >= 0 ? 1 : -0.6);
+
+    // Apply global drag
+    this.vel.scale(this.globalDrag);
+
+    // Update position
+    this.car.x += this.vel.x * dt;
+    this.car.y += this.vel.y * dt;
+
+    // Keep inside world
+    this.car.x = Phaser.Math.Clamp(this.car.x, 0, WIDTH);
+    this.car.y = Phaser.Math.Clamp(this.car.y, 0, HEIGHT);
+
+    // Collision with walls: simple rectangle check
+    for (let w of this.walls) {
+      if (Phaser.Geom.Rectangle.ContainsPoint(w, this.car)) {
+        // push back along forward direction and reduce speed
+        this.car.x -= forward.x * 8;
+        this.car.y -= forward.y * 8;
+        // heavy speed penalty on collision + skid burst
+        this.vel.scale(0.28);
+        if (this.skidEmitter) {
+          // burst of particles
+          this.skidEmitter.explode(10, this.car.x, this.car.y);
+        }
+      }
+    }
+
+    // Checkpoints detection
+    const carPoint = new Phaser.Geom.Point(this.car.x, this.car.y);
+    const cp = this.checkpoints[this.currentCP];
+    if (Phaser.Geom.Rectangle.ContainsPoint(cp, carPoint)) {
+      this.currentCP++;
+      if (this.currentCP >= this.checkpoints.length) {
+        this.laps++;
+        this.currentCP = 0;
+        this.lastLapTime = (time - this.lapStartTime) / 1000;
+        this.lapStartTime = time;
+      }
+      // visual flash (quick)
+      this.cpGraphics.clear();
+      this.cpGraphics.fillStyle(0x00ff00, 0.15);
+      this.checkpoints.forEach((c, i) => this.cpGraphics.fillRectShape(c));
+      this.cpGraphics.lineStyle(2, 0xffff00, 0.6);
+      this.checkpoints.forEach(cp => this.cpGraphics.strokeRectShape(cp));
+    }
+
+    // Suspension (bobbing) and tilt based on lateral velocity & acceleration changes
+    const speedNorm = Phaser.Math.Clamp(Math.abs(forwardVel) / this.maxSpeed, 0, 1);
+    // simple sinus bobbing influenced by speed and a damping on sudden changes
+    const t = this.time.now / 1000;
+    const bob = Math.sin(t * this.suspensionFreq * (0.6 + speedNorm)) * this.suspensionAmount * (0.25 + 0.75 * speedNorm);
+    // tilt: depend on lateralVel and change in forwardVel
+    const accel = (this.lastVelForTilt - forwardVel) * 0.02;
+    const tiltFromLateral = Phaser.Math.Clamp(lateralVel * 0.02, -6, 6);
+    const tilt = tiltFromLateral + accel;
+    // Smoothly apply bob and tilt
+    this.car.y += (bob - (this.car._lastBob || 0)) * 1.0;
+    this.car._lastBob = bob;
+    const visualTilt = Phaser.Math.Linear(this.car._visualTilt || 0, tilt, 0.08);
+    this.car.setScale(0.5 + Math.abs(visualTilt) * 0.002);
+    this.car._visualTilt = visualTilt;
+
+    // Update trail or dust emitter follow
+    if (this.dustEmitter) {
+      this.dustEmitter.setPosition(this.car.x - forward.x*26, this.car.y - forward.y*26);
+      this.dustEmitter.setSpeed({ min: 40 + speedNorm*40, max: 120 + speedNorm*120 });
+    }
+    if (this.skidEmitter) {
+      this.skidEmitter.setPosition(this.car.x + forward.x*10, this.car.y + forward.y*10);
+    }
+
+    // Update engine audio
+    this.updateEngineAudio(speedNorm);
+
+    // UI updates
+    const speed = Math.round(this.vel.length());
+    this.speedText.setText('Velocidad: ' + speed + ' px/s');
+    this.lapText.setText('Vueltas: ' + this.laps + '   Última vuelta: ' + (this.lastLapTime ? this.lastLapTime.toFixed(2)+'s' : '--'));
+    const currentTime = (time - this.lapStartTime) / 1000;
+    this.timeText.setText('Tiempo actual: ' + currentTime.toFixed(2) + 's    CP: ' + (this.currentCP+1) + '/' + this.checkpoints.length);
+
+    // store lastVel for tilt calc
+    this.lastVelForTilt = forwardVel;
+  }
+
+  setLandscape(index) {
+    this.landIndex = Phaser.Math.Wrap(index, 0, landscapes.length);
+    this.bg.setTexture(landscapes[this.landIndex].key);
+    this.landText.setText('Paisaje: ' + landscapes[this.landIndex].name);
+  }
+
+  resetCar() {
+    this.car.x = WIDTH/2;
+    this.car.y = HEIGHT/2 + 180;
+    this.car.angle = 0;
+    this.vel.set(0,0);
+    this.currentCP = 0;
+    this.laps = 0;
+    this.lapStartTime = this.time.now;
+    this.lastLapTime = 0;
+    this.trail.clear();
+    if (this.dustEmitter) this.dustEmitter.setQuantity(0);
+    if (this.skidEmitter) this.skidEmitter.setQuantity(0);
+  }
+}
+
+const config = {
+  type: Phaser.AUTO,
+  width: WIDTH,
+  height: HEIGHT,
+  backgroundColor: '#6b6b6b',
+  scene: MainScene,
+  physics: { default: 'arcade' }
+};
+
+new Phaser.Game(config);
+</script>
+</body>
+</html>
